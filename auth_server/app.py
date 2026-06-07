@@ -6,10 +6,12 @@ from auth_server.crypto_engine import get_server_key_pair, issue_access_token, v
 from auth_server.pkce_store import get_auth_code_store
 from auth_server.pkce_engine import verify_pkce_challenge, PKCEVerificationError, SUPPORTED_METHOD
 from auth_server.device_store import get_device_store, DeviceStore, DeviceStatus, DEVICE_TTL_SECS, POLL_INTERVAL_SECS
+from auth_server.dpop_engine import verify_dpop_proof, DPoPError
 
 app = Flask(__name__)
 RESOURCE_AUDIENCE = "https://api.bank.example"
 VERIFICATION_URI  = "https://auth.bank.example/activate"
+TOKEN_ENDPOINT_URI = "https://auth.bank.example/token"
 
 REGISTERED_CLIENTS: dict[str, dict] = {
     "bank-spa-client": {
@@ -152,14 +154,31 @@ def token():
     else:
         f = request.form
     grant_type = f.get("grant_type", "")
+    dpop_header = request.headers.get("DPoP", "").strip()
+    dpop_result = None
+    if dpop_header:
+        try:
+            dpop_result = verify_dpop_proof(
+                dpop_header_value = dpop_header,
+                expected_htm      = "POST",
+                expected_htu      = TOKEN_ENDPOINT_URI,
+            )
+        except DPoPError as exc:
+            return _token_error("invalid_dpop_proof", str(exc))
+
     if grant_type == "authorization_code":
-        return _handle_authorization_code(f)
+        return _handle_authorization_code(f, dpop_result)
     elif grant_type == DEVICE_GRANT_TYPE:
-        return _handle_device_code(f)
+        return _handle_device_code(f, dpop_result)
     else:
         return _token_error("unsupported_grant_type", f"grant_type '{grant_type}' is not supported")
 
-def _handle_authorization_code(f):
+def _build_dpop_extra_claims(dpop_result: dict | None) -> dict:
+    if dpop_result is None:
+        return {}
+    return {"cnf": {"jkt": dpop_result["thumbprint"]}}
+
+def _handle_authorization_code(f, dpop_result: dict | None):
     code          = f.get("code", "")
     redirect_uri  = f.get("redirect_uri", "")
     client_id     = f.get("client_id", "")
@@ -183,21 +202,23 @@ def _handle_authorization_code(f):
     if not amr:
         amr = ["pwd"]
     key_pair     = get_server_key_pair()
+    extra_claims = _build_dpop_extra_claims(dpop_result)
+    extra_claims["amr"] = amr
     access_token = issue_access_token(
         key_pair     = key_pair,
         subject      = record.subject,
         audience     = RESOURCE_AUDIENCE,
         permissions  = _scope_to_permissions(record.scope),
-        extra_claims = {"amr": amr},
+        extra_claims = extra_claims,
     )
     return jsonify({
         "access_token":  access_token,
-        "token_type":    "Bearer",
+        "token_type":    "DPoP" if dpop_result else "Bearer",
         "expires_in":    3600,
         "scope":         record.scope,
     })
 
-def _handle_device_code(f):
+def _handle_device_code(f, dpop_result: dict | None):
     device_code = f.get("device_code", "")
     client_id   = f.get("client_id", "")
     if not device_code or not client_id:
@@ -221,15 +242,17 @@ def _handle_device_code(f):
     assert result == PollResult.APPROVED and record is not None
     key_pair     = get_server_key_pair()
     subject      = record.subject or f"device@{record.client_id}"
+    extra_claims = _build_dpop_extra_claims(dpop_result)
     access_token = issue_access_token(
         key_pair     = key_pair,
         subject      = subject,
         audience     = RESOURCE_AUDIENCE,
         permissions  = _scope_to_permissions(record.scope),
+        extra_claims = extra_claims,
     )
     return jsonify({
         "access_token":  access_token,
-        "token_type":    "Bearer",
+        "token_type":    "DPoP" if dpop_result else "Bearer",
         "expires_in":    3600,
         "scope":         record.scope,
     })
