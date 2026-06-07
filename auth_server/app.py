@@ -7,6 +7,7 @@ from auth_server.pkce_store import get_auth_code_store
 from auth_server.pkce_engine import verify_pkce_challenge, PKCEVerificationError, SUPPORTED_METHOD
 from auth_server.device_store import get_device_store, DeviceStore, DeviceStatus, DEVICE_TTL_SECS, POLL_INTERVAL_SECS
 from auth_server.dpop_engine import verify_dpop_proof, DPoPError
+from auth_server.refresh_store import get_refresh_store, RefreshTokenError, RefreshTokenNotFound, RefreshTokenConsumed, RefreshTokenRevoked
 
 app = Flask(__name__)
 RESOURCE_AUDIENCE = "https://api.bank.example"
@@ -170,6 +171,8 @@ def token():
         return _handle_authorization_code(f, dpop_result)
     elif grant_type == DEVICE_GRANT_TYPE:
         return _handle_device_code(f, dpop_result)
+    elif grant_type == "refresh_token":
+        return _handle_refresh_token(f, dpop_result)
     else:
         return _token_error("unsupported_grant_type", f"grant_type '{grant_type}' is not supported")
 
@@ -211,11 +214,14 @@ def _handle_authorization_code(f, dpop_result: dict | None):
         permissions  = _scope_to_permissions(record.scope),
         extra_claims = extra_claims,
     )
+    rt_store      = get_refresh_store()
+    refresh_token = rt_store.issue(client_id=client_id, subject=record.subject, scope=record.scope)
     return jsonify({
         "access_token":  access_token,
         "token_type":    "DPoP" if dpop_result else "Bearer",
         "expires_in":    3600,
         "scope":         record.scope,
+        "refresh_token": refresh_token,
     })
 
 def _handle_device_code(f, dpop_result: dict | None):
@@ -250,11 +256,51 @@ def _handle_device_code(f, dpop_result: dict | None):
         permissions  = _scope_to_permissions(record.scope),
         extra_claims = extra_claims,
     )
+    rt_store      = get_refresh_store()
+    refresh_token = rt_store.issue(client_id=record.client_id, subject=subject, scope=record.scope)
     return jsonify({
         "access_token":  access_token,
         "token_type":    "DPoP" if dpop_result else "Bearer",
         "expires_in":    3600,
         "scope":         record.scope,
+        "refresh_token": refresh_token,
+    })
+
+def _handle_refresh_token(f, dpop_result: dict | None):
+    refresh_token = f.get("refresh_token", "")
+    client_id     = f.get("client_id", "")
+    if not refresh_token or not client_id:
+        return _token_error("invalid_request", "refresh_token and client_id are required")
+    rt_store = get_refresh_store()
+    try:
+        new_rt_record = rt_store.rotate(refresh_token)
+    except RefreshTokenConsumed:
+        return _token_error("invalid_grant", "Refresh token has already been used. Session revoked for security.")
+    except RefreshTokenRevoked:
+        return _token_error("invalid_grant", "Refresh token has been revoked. Please re-authenticate.")
+    except RefreshTokenNotFound:
+        return _token_error("invalid_grant", "Refresh token not found or has expired.")
+    except RefreshTokenError as exc:
+        return _token_error("invalid_grant", str(exc))
+
+    if not secrets.compare_digest(new_rt_record.client_id.encode(), client_id.encode()):
+        return _token_error("invalid_grant", "client_id mismatch")
+
+    key_pair     = get_server_key_pair()
+    extra_claims = _build_dpop_extra_claims(dpop_result)
+    access_token = issue_access_token(
+        key_pair     = key_pair,
+        subject      = new_rt_record.subject,
+        audience     = RESOURCE_AUDIENCE,
+        permissions  = _scope_to_permissions(new_rt_record.scope),
+        extra_claims = extra_claims,
+    )
+    return jsonify({
+        "access_token":  access_token,
+        "token_type":    "DPoP" if dpop_result else "Bearer",
+        "expires_in":    3600,
+        "scope":         new_rt_record.scope,
+        "refresh_token": new_rt_record.token,
     })
 
 if __name__ == "__main__":
