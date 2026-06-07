@@ -5,9 +5,11 @@ from flask import Flask, jsonify, redirect, request
 from auth_server.crypto_engine import get_server_key_pair, issue_access_token, validate_access_token, TokenValidationError, ISSUER
 from auth_server.pkce_store import get_auth_code_store
 from auth_server.pkce_engine import verify_pkce_challenge, PKCEVerificationError, SUPPORTED_METHOD
+from auth_server.device_store import get_device_store, DeviceStore, DeviceStatus, DEVICE_TTL_SECS, POLL_INTERVAL_SECS
 
 app = Flask(__name__)
 RESOURCE_AUDIENCE = "https://api.bank.example"
+VERIFICATION_URI  = "https://auth.bank.example/activate"
 
 REGISTERED_CLIENTS: dict[str, dict] = {
     "bank-spa-client": {
@@ -22,6 +24,8 @@ REGISTERED_CLIENTS: dict[str, dict] = {
         "type": "confidential",
     },
 }
+
+DEVICE_GRANT_TYPE = "urn:ietf:params:oauth:grant-type:device_code"
 
 def _auth_error(error: str, description: str, status: int = 400):
     return jsonify({"error": error, "error_description": description}), status
@@ -107,6 +111,40 @@ def authorize():
     params   = urllib.parse.urlencode({"code": code, "state": state})
     return redirect(f"{redirect_uri}?{params}", code=302)
 
+@app.post("/device/authorize")
+def device_authorize():
+    body      = request.get_json(force=True, silent=True) or {}
+    client_id = body.get("client_id", "")
+    if not client_id or client_id not in REGISTERED_CLIENTS:
+        return _auth_error("unauthorized_client", "Unknown or missing client_id")
+    store = get_device_store()
+    device_code, user_code = store.create_device_session(
+        client_id = client_id,
+        scope     = body.get("scope", "openid profile"),
+    )
+    return jsonify({
+        "device_code":      device_code,
+        "user_code":        user_code,
+        "verification_uri": VERIFICATION_URI,
+        "expires_in":       DEVICE_TTL_SECS,
+        "interval":         POLL_INTERVAL_SECS,
+    }), 200
+
+@app.post("/device/verify")
+def device_verify():
+    body      = request.get_json(force=True, silent=True) or {}
+    user_code = body.get("user_code", "").upper()
+    action    = body.get("action", "").lower()
+    subject   = body.get("subject", "pos-operator-001")
+    if not user_code or action not in ("approve", "deny"):
+        return _auth_error("invalid_request", "user_code and action ('approve'|'deny') are required")
+    new_status = DeviceStatus.APPROVED if action == "approve" else DeviceStatus.DENIED
+    store      = get_device_store()
+    updated    = store.set_status(user_code, new_status, subject)
+    if not updated:
+        return _auth_error("invalid_grant", "user_code not found, expired, or already consumed", 404)
+    return jsonify({"status": new_status.value, "user_code": user_code}), 200
+
 @app.post("/token")
 def token():
     if request.content_type and "json" in request.content_type:
@@ -116,6 +154,8 @@ def token():
     grant_type = f.get("grant_type", "")
     if grant_type == "authorization_code":
         return _handle_authorization_code(f)
+    elif grant_type == DEVICE_GRANT_TYPE:
+        return _handle_device_code(f)
     else:
         return _token_error("unsupported_grant_type", f"grant_type '{grant_type}' is not supported")
 
@@ -124,25 +164,20 @@ def _handle_authorization_code(f):
     redirect_uri  = f.get("redirect_uri", "")
     client_id     = f.get("client_id", "")
     code_verifier = f.get("code_verifier", "")
-
     if not all([code, redirect_uri, client_id, code_verifier]):
         return _token_error("invalid_request", "code, redirect_uri, client_id, code_verifier required")
-
     store  = get_auth_code_store()
     record = store.consume_code(code)
     if record is None:
         return _token_error("invalid_grant", "Authorization code invalid, expired, or already used")
-
     if not secrets.compare_digest(record.client_id.encode(), client_id.encode()):
         return _token_error("invalid_grant", "client_id mismatch")
     if not secrets.compare_digest(record.redirect_uri.encode(), redirect_uri.encode()):
         return _token_error("invalid_grant", "redirect_uri mismatch")
-
     try:
         verify_pkce_challenge(code_verifier, record.code_challenge, SUPPORTED_METHOD)
     except PKCEVerificationError:
         return _token_error("invalid_grant", "PKCE verification failed")
-
     login_methods_raw = f.get("login_methods", "pwd")
     amr = [m.strip() for m in login_methods_raw.split(",") if m.strip()]
     if not amr:
@@ -154,6 +189,43 @@ def _handle_authorization_code(f):
         audience     = RESOURCE_AUDIENCE,
         permissions  = _scope_to_permissions(record.scope),
         extra_claims = {"amr": amr},
+    )
+    return jsonify({
+        "access_token":  access_token,
+        "token_type":    "Bearer",
+        "expires_in":    3600,
+        "scope":         record.scope,
+    })
+
+def _handle_device_code(f):
+    device_code = f.get("device_code", "")
+    client_id   = f.get("client_id", "")
+    if not device_code or not client_id:
+        return _token_error("invalid_request", "device_code and client_id are required")
+    store  = get_device_store()
+    result, record = store.poll(device_code, client_id)
+    PollResult = DeviceStore.PollResult
+    if result == PollResult.SLOW_DOWN:
+        new_interval = store.get_current_interval(device_code)
+        return jsonify({
+            "error":             "slow_down",
+            "error_description": "Polling too fast. Back off and retry.",
+            "interval":          new_interval,
+        }), 400
+    if result == PollResult.AUTHORIZATION_PENDING:
+        return _token_error("authorization_pending", "User has not yet authorized")
+    if result == PollResult.ACCESS_DENIED:
+        return _token_error("access_denied", "User denied the authorization request")
+    if result in (PollResult.NOT_FOUND, PollResult.EXPIRED):
+        return _token_error("expired_token", "device_code not found or expired")
+    assert result == PollResult.APPROVED and record is not None
+    key_pair     = get_server_key_pair()
+    subject      = record.subject or f"device@{record.client_id}"
+    access_token = issue_access_token(
+        key_pair     = key_pair,
+        subject      = subject,
+        audience     = RESOURCE_AUDIENCE,
+        permissions  = _scope_to_permissions(record.scope),
     )
     return jsonify({
         "access_token":  access_token,
